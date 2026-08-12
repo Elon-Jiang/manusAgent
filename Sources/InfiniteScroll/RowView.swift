@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct RowView: View {
+    @EnvironmentObject var store: PanelStore
     @ObservedObject var panel: PanelModel
     let index: Int
     let fontSize: CGFloat
@@ -34,6 +35,7 @@ struct RowView: View {
                 .onHover { hovering in
                     if hovering { NSCursor.arrow.push() } else { NSCursor.pop() }
                 }
+                .disabled(panel.cells.contains(where: { $0.isMailbox }))
 
                 if panel.isMaster {
                     Image(systemName: "lock.fill")
@@ -110,6 +112,7 @@ struct RowView: View {
 // MARK: - CellView: renders a terminal or notes cell
 
 struct CellView: View {
+    @EnvironmentObject var store: PanelStore
     @ObservedObject var cell: CellModel
     let fontSize: CGFloat
     let fontName: String
@@ -123,15 +126,15 @@ struct CellView: View {
                 fontSize: fontSize,
                 fontName: fontName,
                 onExit: { _ in cell.isRunning = false },
-                onCwdChange: { cwd in cell.cwd = cwd }
+                onCwdChange: { cwd in cell.cwd = cwd },
+                agentNode: cell.agentNode
             )
         case .notes:
-            MarkdownNotesView(
-                notesID: cell.id,
-                text: $cell.text,
-                fontSize: fontSize,
-                fontName: fontName
-            )
+            if cell.isMailbox {
+                MailboxView(text: store.mailboxText(for: cell), fontSize: fontSize, fontName: fontName)
+            } else {
+                MarkdownNotesView(notesID: cell.id, text: $cell.text, fontSize: fontSize, fontName: fontName)
+            }
         }
     }
 }

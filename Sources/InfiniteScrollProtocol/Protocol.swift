@@ -15,6 +15,11 @@ public struct CLIRequest: Codable {
     public var keys: [String]?
     public var scrollback: Int?
     public var cellType: String?
+    public var agentNodeID: String?
+    public var credential: String?
+    public var recipientNodeID: String?
+    public var messageKind: String?
+    public var command: String?
 
     public init(
         kind: String,
@@ -23,7 +28,12 @@ public struct CLIRequest: Codable {
         text: String? = nil,
         keys: [String]? = nil,
         scrollback: Int? = nil,
-        cellType: String? = nil
+        cellType: String? = nil,
+        agentNodeID: String? = nil,
+        credential: String? = nil,
+        recipientNodeID: String? = nil,
+        messageKind: String? = nil,
+        command: String? = nil
     ) {
         self.kind = kind
         self.cell = cell
@@ -32,6 +42,41 @@ public struct CLIRequest: Codable {
         self.keys = keys
         self.scrollback = scrollback
         self.cellType = cellType
+        self.agentNodeID = agentNodeID
+        self.credential = credential
+        self.recipientNodeID = recipientNodeID
+        self.messageKind = messageKind
+        self.command = command
+    }
+}
+
+public struct AgentNodeInfo: Codable {
+    public var id: String
+    public var role: String
+    public var parentNodeID: String?
+
+    public init(id: String, role: String, parentNodeID: String?) {
+        self.id = id
+        self.role = role
+        self.parentNodeID = parentNodeID
+    }
+}
+
+public struct MailboxMessageInfo: Codable {
+    public var id: String
+    public var senderNodeID: String
+    public var recipientNodeID: String
+    public var kind: String
+    public var body: String
+    public var createdAt: String
+
+    public init(id: String, senderNodeID: String, recipientNodeID: String, kind: String, body: String, createdAt: String) {
+        self.id = id
+        self.senderNodeID = senderNodeID
+        self.recipientNodeID = recipientNodeID
+        self.kind = kind
+        self.body = body
+        self.createdAt = createdAt
     }
 }
 
@@ -90,6 +135,8 @@ public struct CLIResponse: Codable {
     public var text: String?
     public var cell: CellInfo?
     public var event: EventInfo?
+    public var node: AgentNodeInfo?
+    public var messages: [MailboxMessageInfo]?
 
     public init(
         ok: Bool,
@@ -97,7 +144,9 @@ public struct CLIResponse: Codable {
         rows: [RowInfo]? = nil,
         text: String? = nil,
         cell: CellInfo? = nil,
-        event: EventInfo? = nil
+        event: EventInfo? = nil,
+        node: AgentNodeInfo? = nil,
+        messages: [MailboxMessageInfo]? = nil
     ) {
         self.ok = ok
         self.error = error
@@ -105,6 +154,8 @@ public struct CLIResponse: Codable {
         self.text = text
         self.cell = cell
         self.event = event
+        self.node = node
+        self.messages = messages
     }
 
     public static func okEmpty() -> CLIResponse { CLIResponse(ok: true) }

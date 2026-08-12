@@ -125,3 +125,12 @@ You are reading this in a notes cell at **1.2**. The user's intent is
 that you treat Row 1 as your own scratch space if you want, OR ignore
 this convention — the only hard rule is that Row 0 is genuinely you and
 genuinely invisible. Everything else is policy.
+
+## Agent mailbox mode
+
+Terminals created by the organization control plane receive a fixed node
+identity. Use `infinite-scroll agent prompt` to read your role and
+`infinite-scroll agent inbox` before acting. The agent CLI persists messages
+and permits only direct parent/child communication. Use `report`, `request`,
+or `escalate` to communicate upward; leaders may create workers and the root
+may create rows. Do not use the administration CLI to bypass this topology.

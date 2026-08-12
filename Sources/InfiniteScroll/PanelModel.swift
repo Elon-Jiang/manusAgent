@@ -13,12 +13,16 @@ class CellModel: ObservableObject, Identifiable {
     @Published var cwd: String
     @Published var text: String
     @Published var isRunning: Bool = true
+    var agentNode: AgentNode?
+    var isMailbox: Bool
 
-    init(type: CellType, id: UUID = UUID(), cwd: String? = nil, text: String = "") {
+    init(type: CellType, id: UUID = UUID(), cwd: String? = nil, text: String = "", agentNode: AgentNode? = nil, isMailbox: Bool = false) {
         self.id = id
         self.type = type
         self.cwd = cwd ?? NSHomeDirectory()
         self.text = text
+        self.agentNode = agentNode
+        self.isMailbox = isMailbox
     }
 }
 
@@ -76,6 +80,8 @@ struct CellState: Codable {
     let type: CellType
     let cwd: String?
     let text: String?
+    let agentNode: AgentNode?
+    let isMailbox: Bool?
 }
 
 struct PanelState: Codable {
@@ -96,7 +102,9 @@ extension CellModel {
             id: id.uuidString,
             type: type,
             cwd: type == .terminal ? cwd : nil,
-            text: type == .notes ? text : nil
+            text: type == .notes ? text : nil,
+            agentNode: agentNode,
+            isMailbox: isMailbox
         )
     }
 
@@ -105,7 +113,9 @@ extension CellModel {
             type: state.type,
             id: UUID(uuidString: state.id) ?? UUID(),
             cwd: state.cwd,
-            text: state.text ?? ""
+            text: state.text ?? "",
+            agentNode: state.agentNode,
+            isMailbox: state.isMailbox ?? false
         )
     }
 }

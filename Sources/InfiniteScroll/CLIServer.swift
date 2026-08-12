@@ -154,6 +154,7 @@ final class CLIServer {
         switch req.kind {
         case "capture": response = handleCaptureOffMain(req)
         case "send":    response = handleSendOffMain(req)
+        case "agent-activate": response = handleAgentActivateOffMain(req)
         default:        response = DispatchQueue.main.sync { handle(req) }
         }
         writeResponse(response, to: fd)
@@ -235,6 +236,33 @@ final class CLIServer {
         }
     }
 
+    private func handleAgentActivateOffMain(_ req: CLIRequest) -> CLIResponse {
+        let plan: SendPlan = DispatchQueue.main.sync {
+            guard let store = store else { return .fail("store unavailable") }
+            guard let sender = authenticateAgent(req, store: store) else { return .fail("invalid agent identity") }
+            guard let targetID = req.recipientNodeID.flatMap(UUID.init(uuidString:)),
+                  let recipient = store.node(for: targetID), store.canCommunicate(sender, with: recipient),
+                  recipient.parentNodeID == sender.id,
+                  let cell = store.cell(forNode: targetID), cell.type == .terminal
+            else { return .fail("activation target must be a direct child") }
+            return .send(session: TmuxManager.sessionName(for: cell.id))
+        }
+        guard case .send(let session) = plan else {
+            if case .fail(let message) = plan { return .failure(message) }
+            return .failure("could not activate child")
+        }
+        guard let command = req.command?.trimmingCharacters(in: .whitespacesAndNewlines), !command.isEmpty else {
+            return .failure("activation command is required")
+        }
+        // The prompt is resolved inside the child process, after its node credentials
+        // have been inherited by the tmux shell. This keeps the adapter runtime-neutral.
+        let bootstrap = "\(command) \"$(infinite-scroll agent prompt)\""
+        _ = TmuxManager.run(["send-keys", "-t", session, "-X", "cancel"])
+        _ = TmuxManager.run(["send-keys", "-t", session, "-l", bootstrap])
+        TmuxManager.sendKeys(session, keys: ["Enter"])
+        return .okEmpty()
+    }
+
     private func writeResponse(_ response: CLIResponse, to fd: Int32) {
         guard var data = try? JSONEncoder().encode(response) else { return }
         data.append(0x0A)
@@ -275,6 +303,40 @@ final class CLIServer {
             return CLIResponse(ok: true, text: "pong")
         case "list":
             return CLIResponse(ok: true, rows: store.cliVisibleSnapshot())
+        case "agent-prompt":
+            guard let node = authenticateAgent(req, store: store) else { return .failure("invalid agent identity") }
+            return CLIResponse(ok: true, text: store.prompt(for: node), node: node.toInfo())
+        case "agent-inbox":
+            guard let node = authenticateAgent(req, store: store) else { return .failure("invalid agent identity") }
+            let inbox = store.mailboxMessages.filter { $0.recipientNodeID == node.id }.sorted { $0.createdAt < $1.createdAt }
+            return CLIResponse(ok: true, node: node.toInfo(), messages: inbox.map { $0.toInfo() })
+        case "agent-send":
+            guard let sender = authenticateAgent(req, store: store),
+                  let targetID = req.recipientNodeID.flatMap(UUID.init(uuidString:)),
+                  let recipient = store.node(for: targetID)
+            else { return .failure("invalid agent identity or recipient") }
+            guard store.appendMessage(sender: sender, recipient: recipient,
+                                      kind: req.messageKind ?? "message", body: req.text ?? "") != nil
+            else { return .failure("messages may be sent only to a direct parent or child") }
+            return .okEmpty()
+        case "agent-upward":
+            guard let sender = authenticateAgent(req, store: store),
+                  let parentID = sender.parentNodeID, let parent = store.node(for: parentID)
+            else { return .failure("root has no parent mailbox") }
+            guard store.appendMessage(sender: sender, recipient: parent,
+                                      kind: req.messageKind ?? "report", body: req.text ?? "") != nil
+            else { return .failure("could not deliver upward message") }
+            return .okEmpty()
+        case "agent-spawn-row":
+            guard let root = authenticateAgent(req, store: store), let child = store.spawnRow(for: root) else {
+                return .failure("only the Row 0 root may create rows")
+            }
+            return CLIResponse(ok: true, text: store.prompt(for: child), node: child.toInfo())
+        case "agent-spawn-worker":
+            guard let leader = authenticateAgent(req, store: store), let child = store.spawnWorker(for: leader) else {
+                return .failure("only a row leader may create workers in its own row")
+            }
+            return CLIResponse(ok: true, text: store.prompt(for: child), node: child.toInfo())
         case "focus":
             return resolveCellForCLI(req.cell, store: store).flatMap { r, c in
                 store.cliFocusCell(rowIdx: r, cellIdx: c)
@@ -337,6 +399,14 @@ final class CLIServer {
             return .failure("row 0 is reserved (master row)")
         }
         return .found(r, c)
+    }
+
+    private func authenticateAgent(_ req: CLIRequest, store: PanelStore) -> AgentNode? {
+        guard let nodeID = req.agentNodeID.flatMap(UUID.init(uuidString:)),
+              let credential = req.credential,
+              let node = store.node(for: nodeID), node.credential == credential
+        else { return nil }
+        return node
     }
 }
 

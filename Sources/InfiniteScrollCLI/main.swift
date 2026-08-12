@@ -46,6 +46,8 @@ case "uninstall":
     cmdUninstall()
 case "socket-path":
     print(CLISocket.path)
+case "agent":
+    cmdAgent(rest)
 default:
     fputs("infinite-scroll: unknown command '\(command)'\n", stderr)
     fputs("Run 'infinite-scroll --help' for usage.\n", stderr)
@@ -223,6 +225,86 @@ func cmdPing() {
     } else {
         fail(resp)
     }
+}
+
+// MARK: - Agent commands (identity is supplied only by initialized terminals)
+
+func cmdAgent(_ args: [String]) {
+    guard let subcommand = args.first else { agentUsage(); exit(2) }
+    guard let identity = agentIdentity() else {
+        fputs("infinite-scroll agent: this terminal has no agent identity\n", stderr)
+        exit(2)
+    }
+    let rest = Array(args.dropFirst())
+    let base = identity
+    let response: CLIResponse
+    switch subcommand {
+    case "prompt":
+        response = sendOne(CLIRequest(kind: "agent-prompt", agentNodeID: base.0, credential: base.1))
+        guard response.ok else { fail(response); return }
+        if let text = response.text { print(text) }
+    case "inbox":
+        response = sendOne(CLIRequest(kind: "agent-inbox", agentNodeID: base.0, credential: base.1))
+        guard response.ok else { fail(response); return }
+        printAgentMessages(response.messages ?? [])
+    case "send":
+        guard rest.count >= 2 else { agentUsage(); exit(2) }
+        response = sendOne(CLIRequest(kind: "agent-send", text: Array(rest.dropFirst()).joined(separator: " "),
+                                      agentNodeID: base.0, credential: base.1, recipientNodeID: rest[0], messageKind: "message"))
+        guard response.ok else { fail(response); return }
+    case "report", "request", "escalate":
+        guard !rest.isEmpty else { agentUsage(); exit(2) }
+        response = sendOne(CLIRequest(kind: "agent-upward", text: rest.joined(separator: " "),
+                                      agentNodeID: base.0, credential: base.1, messageKind: subcommand))
+        guard response.ok else { fail(response); return }
+    case "spawn-row":
+        response = sendOne(CLIRequest(kind: "agent-spawn-row", agentNodeID: base.0, credential: base.1))
+        printSpawn(response)
+    case "spawn-worker":
+        response = sendOne(CLIRequest(kind: "agent-spawn-worker", agentNodeID: base.0, credential: base.1))
+        printSpawn(response)
+    case "activate":
+        guard rest.count >= 3, rest[1] == "--command" else { agentUsage(); exit(2) }
+        response = sendOne(CLIRequest(kind: "agent-activate", agentNodeID: base.0, credential: base.1,
+                                      recipientNodeID: rest[0], command: Array(rest.dropFirst(2)).joined(separator: " ")))
+        guard response.ok else { fail(response); return }
+    default:
+        agentUsage(); exit(2)
+    }
+}
+
+func agentIdentity() -> (String, String)? {
+    let env = ProcessInfo.processInfo.environment
+    guard let node = env["INFINITE_SCROLL_AGENT_NODE_ID"],
+          let credential = env["INFINITE_SCROLL_AGENT_CREDENTIAL"], !node.isEmpty, !credential.isEmpty
+    else { return nil }
+    return ((node, credential))
+}
+
+func printAgentMessages(_ messages: [MailboxMessageInfo]) {
+    if messages.isEmpty { print("(inbox empty)"); return }
+    for message in messages {
+        print("[\(message.createdAt)] \(message.senderNodeID) [\(message.kind)]")
+        print(message.body)
+    }
+}
+
+func printSpawn(_ response: CLIResponse) {
+    guard response.ok, let node = response.node else { fail(response); return }
+    print(node.id)
+    if let prompt = response.text { print(prompt) }
+}
+
+func agentUsage() {
+    print("""
+    usage: infinite-scroll agent <command>
+      prompt
+      inbox
+      send <direct-node-id> <message>
+      report|request|escalate <message>
+      spawn-row | spawn-worker
+      activate <direct-child-node-id> --command <runtime command>
+    """)
 }
 
 // MARK: - Install / uninstall
@@ -467,6 +549,8 @@ func printHelp() {
       watch                          Stream JSON snapshots on every change
       ping                           Verify the app is running
       socket-path                    Print the socket path
+
+      agent <command>                Authenticated parent/child mailbox commands
       install [PATH]                 Install symlink at /usr/local/bin/infinite-scroll
                                      (prompts for admin password if needed)
       uninstall                      Remove the symlink

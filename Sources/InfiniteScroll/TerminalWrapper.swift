@@ -137,6 +137,7 @@ struct TerminalWrapper: NSViewRepresentable {
     let fontName: String
     let onExit: (Int32) -> Void
     let onCwdChange: (String) -> Void
+    let agentNode: AgentNode?
 
     func makeNSView(context: Context) -> LocalProcessTerminalView {
         let termView = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
@@ -157,7 +158,11 @@ struct TerminalWrapper: NSViewRepresentable {
         termView.processDelegate = context.coordinator
 
         let env = ProcessLocator.shellEnvironment()
-        let envPairs = env.map { "\($0.key)=\($0.value)" }
+        var envPairs = env.map { "\($0.key)=\($0.value)" }
+        if let agentNode {
+            envPairs.append("INFINITE_SCROLL_AGENT_NODE_ID=\(agentNode.id.uuidString)")
+            envPairs.append("INFINITE_SCROLL_AGENT_CREDENTIAL=\(agentNode.credential)")
+        }
 
         // Use tmux if available for session persistence
         let sessionName = TmuxManager.sessionName(for: terminalID)

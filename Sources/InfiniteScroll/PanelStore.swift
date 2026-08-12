@@ -18,6 +18,7 @@ class PanelStore: ObservableObject {
     @Published var rowHeight: CGFloat = PanelStore.defaultRowHeight
     @Published var focusedCellID: UUID?
     @Published var showHelp: Bool = false
+    @Published var mailboxMessages: [MailboxMessage] = []
     private var nextIndex = 1
     private var autosaveCancellables: Set<AnyCancellable> = []
     private var nestedCancellables: Set<AnyCancellable> = []
@@ -42,7 +43,9 @@ class PanelStore: ObservableObject {
             for (i, state) in saved.panels.enumerated() {
                 panels.append(PanelModel.from(state: state, index: i))
             }
+            mailboxMessages = saved.mailboxMessages ?? []
             ensureMasterRow()
+            normalizeOrganization()
             renumberRows()
             print("[InfiniteScroll] Restored \(saved.panels.count) panels, fontSize=\(fontSize), fontName=\(fontName)")
             // Clean up orphaned tmux sessions from previous runs
@@ -59,6 +62,7 @@ class PanelStore: ObservableObject {
             // Master row first, then one worker row
             panels.append(PanelModel(index: 0, isMaster: true))
             addPanel()
+            normalizeOrganization()
         }
 
         $panels
@@ -108,6 +112,11 @@ class PanelStore: ObservableObject {
         // Boot the CLI IPC server so external agents can drive the app.
         cliServer = CLIServer(store: self)
         cliServer?.start()
+
+        // Organization metadata was added after the original workspace format.
+        // Persist a normalized snapshot immediately so a restarted runtime keeps
+        // the same node identities and credentials.
+        DispatchQueue.main.async { [weak self] in self?.save() }
     }
 
     deinit {
@@ -170,6 +179,55 @@ class PanelStore: ObservableObject {
         panels.insert(PanelModel(index: 0, isMaster: true), at: 0)
     }
 
+    /// Guarantees the fixed three-level topology used by the agent control plane.
+    /// The first terminal in Row 0 is the root; the first terminal in any other
+    /// row is its leader; remaining terminals are workers owned by that leader.
+    func normalizeOrganization() {
+        guard let master = panels.first else { return }
+        let rootCell = ensureFirstTerminal(in: master)
+        if rootCell.agentNode == nil || rootCell.agentNode?.role != .root {
+            rootCell.agentNode = AgentNode(role: .root)
+        }
+        let rootID = rootCell.agentNode!.id
+
+        for panel in panels.dropFirst() {
+            let leaderCell = ensureFirstTerminal(in: panel)
+            if leaderCell.agentNode == nil || leaderCell.agentNode?.role != .leader {
+                leaderCell.agentNode = AgentNode(role: .leader, parentNodeID: rootID)
+            } else {
+                leaderCell.agentNode!.parentNodeID = rootID
+            }
+            let leaderID = leaderCell.agentNode!.id
+            for cell in panel.cells where cell.type == .terminal && cell.id != leaderCell.id {
+                if cell.agentNode == nil || cell.agentNode?.role != .worker {
+                    cell.agentNode = AgentNode(role: .worker, parentNodeID: leaderID)
+                } else {
+                    cell.agentNode!.parentNodeID = leaderID
+                }
+            }
+            ensureMailbox(in: panel)
+        }
+        ensureMailbox(in: master)
+    }
+
+    private func ensureFirstTerminal(in panel: PanelModel) -> CellModel {
+        if let terminal = panel.cells.first(where: { $0.type == .terminal }) { return terminal }
+        let terminal = CellModel(type: .terminal)
+        panel.cells.insert(terminal, at: 0)
+        return terminal
+    }
+
+    private func ensureMailbox(in panel: PanelModel) {
+        if !panel.cells.contains(where: { $0.isMailbox }) {
+            if let existingNotes = panel.cells.first(where: { $0.type == .notes }) {
+                existingNotes.isMailbox = true
+            } else {
+                panel.cells.append(CellModel(type: .notes, text: "", isMailbox: true))
+            }
+        }
+        panel.showNotes = true
+    }
+
     func addPanel() {
         let panel = PanelModel(index: panels.count)
         nextIndex += 1
@@ -177,6 +235,7 @@ class PanelStore: ObservableObject {
         let proposed = focusedRow + 1
         let insertAt = max(1, min(proposed, panels.count))
         panels.insert(panel, at: insertAt)
+        normalizeOrganization()
         renumberRows()
         focusedRow = insertAt
         focusedCell = 0
@@ -229,10 +288,12 @@ class PanelStore: ObservableObject {
             // Cmd+D on notes: use cwd of the last terminal in this row
             sourceCwd = panel.cells.last(where: { $0.type == .terminal })?.cwd ?? NSHomeDirectory()
         }
-        let newCell = CellModel(type: .terminal, cwd: sourceCwd)
+        let parentID = panel.cells.first(where: { $0.type == .terminal })?.agentNode?.id
+        let newCell = CellModel(type: .terminal, cwd: sourceCwd,
+                                agentNode: AgentNode(role: .worker, parentNodeID: parentID))
         // Insert before the notes cell (if present) to keep notes rightmost
         let insertIdx: Int
-        if let notesIdx = panel.cells.firstIndex(where: { $0.type == .notes }) {
+        if let notesIdx = panel.cells.firstIndex(where: { $0.isMailbox || $0.type == .notes }) {
             insertIdx = notesIdx
         } else {
             insertIdx = focusedCell + 1
@@ -256,6 +317,10 @@ class PanelStore: ObservableObject {
         }
 
         let cell = panel.cells[focusedCell]
+        if cell.agentNode?.role == .root || cell.agentNode?.role == .leader {
+            NSSound.beep()
+            return
+        }
         // Kill tmux session when explicitly closing a terminal cell
         if cell.type == .terminal {
             let sessionName = TmuxManager.sessionName(for: cell.id)
@@ -376,8 +441,106 @@ class PanelStore: ObservableObject {
             nextIndex: nextIndex,
             fontSize: fontSize,
             fontName: fontName,
-            rowHeight: rowHeight
+            rowHeight: rowHeight,
+            mailboxMessages: mailboxMessages
         )
         PersistenceManager.save(state)
     }
+
+    // MARK: - Agent organization and mailbox
+
+    func node(for id: UUID) -> AgentNode? {
+        panels.lazy.flatMap(\.cells).first(where: { $0.agentNode?.id == id })?.agentNode
+    }
+
+    func cell(forNode id: UUID) -> CellModel? {
+        panels.lazy.flatMap(\.cells).first(where: { $0.agentNode?.id == id })
+    }
+
+    func rowIndex(forNode id: UUID) -> Int? {
+        panels.firstIndex { panel in panel.cells.contains { $0.agentNode?.id == id } }
+    }
+
+    func spawnRow(for root: AgentNode) -> AgentNode? {
+        guard root.role == .root else { return nil }
+        let panel = PanelModel(index: panels.count)
+        panels.append(panel)
+        normalizeOrganization()
+        renumberRows()
+        return panel.cells.first(where: { $0.agentNode?.role == .leader })?.agentNode
+    }
+
+    func spawnWorker(for leader: AgentNode) -> AgentNode? {
+        guard leader.role == .leader, let row = rowIndex(forNode: leader.id), row > 0 else { return nil }
+        let panel = panels[row]
+        let cwd = panel.cells.first(where: { $0.agentNode?.id == leader.id })?.cwd ?? NSHomeDirectory()
+        let worker = CellModel(type: .terminal, cwd: cwd,
+                               agentNode: AgentNode(role: .worker, parentNodeID: leader.id))
+        let insertAt = panel.cells.firstIndex(where: { $0.isMailbox }) ?? panel.cells.count
+        panel.cells.insert(worker, at: insertAt)
+        objectWillChange.send()
+        return worker.agentNode
+    }
+
+    func children(of nodeID: UUID) -> [AgentNode] {
+        panels.lazy.flatMap(\.cells).compactMap(\.agentNode).filter { $0.parentNodeID == nodeID }
+    }
+
+    func canCommunicate(_ sender: AgentNode, with recipient: AgentNode) -> Bool {
+        sender.parentNodeID == recipient.id || recipient.parentNodeID == sender.id
+    }
+
+    func appendMessage(sender: AgentNode, recipient: AgentNode, kind: String, body: String) -> MailboxMessage? {
+        guard canCommunicate(sender, with: recipient), !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let message = MailboxMessage(senderNodeID: sender.id, recipientNodeID: recipient.id, kind: kind, body: body)
+        mailboxMessages.append(message)
+        objectWillChange.send()
+        return message
+    }
+
+    func mailboxText(for mailbox: CellModel) -> String {
+        guard let panel = panels.first(where: { $0.cells.contains(where: { $0.id == mailbox.id }) }),
+              let leader = panel.cells.first(where: { $0.agentNode?.role == (panel.isMaster ? .root : .leader) })?.agentNode
+        else { return "# Mailbox\n\nNo agent node is available." }
+
+        let formatter = ISO8601DateFormatter()
+        let visible: [MailboxMessage]
+        if leader.role == .root {
+            visible = mailboxMessages.filter { $0.senderNodeID == leader.id || $0.recipientNodeID == leader.id }
+        } else {
+            let related = Set(children(of: leader.id).map(\.id) + [leader.parentNodeID].compactMap { $0 })
+            visible = mailboxMessages.filter {
+                ($0.senderNodeID == leader.id && related.contains($0.recipientNodeID)) ||
+                ($0.recipientNodeID == leader.id && related.contains($0.senderNodeID))
+            }
+        }
+        let lines = visible.sorted { $0.createdAt < $1.createdAt }.map { message in
+            "[\(formatter.string(from: message.createdAt))] \(shortNode(message.senderNodeID)) → \(shortNode(message.recipientNodeID)) [\(message.kind)]\n\(message.body)"
+        }
+        let title = "# Mailbox · \(leader.role.displayName)\nNode: \(leader.id.uuidString)"
+        return lines.isEmpty ? "\(title)\n\nNo messages." : "\(title)\n\n\(lines.joined(separator: "\n\n"))"
+    }
+
+    func prompt(for node: AgentNode) -> String {
+        let parent = node.parentNodeID?.uuidString ?? "none"
+        let childrenText: String
+        switch node.role {
+        case .root: childrenText = "You may create rows and manage only their leader nodes."
+        case .leader: childrenText = "You may create and manage workers only in your own row."
+        case .worker: childrenText = "You may not create or manage child agents."
+        }
+        return """
+        You are \(node.role.displayName) in Infinite Scroll.
+        Your node ID is \(node.id.uuidString).
+        Your direct parent node is \(parent).
+
+        Communicate only through `infinite-scroll agent`. You may exchange messages only with your direct parent or direct children. Do not use the administration CLI to inspect, message, or control other rows.
+
+        On activation: run `infinite-scroll agent inbox`, then perform authorized work. Use `report`, `request`, or `escalate` to communicate upward.
+
+        \(childrenText)
+        """
+    }
+
+    private func shortNode(_ id: UUID) -> String { String(id.uuidString.prefix(8)) }
 }
